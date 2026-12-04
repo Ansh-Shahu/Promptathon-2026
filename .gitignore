@@ -59,6 +59,7 @@ pnpm-debug.log*
 .env.local
 .env.*.local
 *.secret
+.env
 
 # ── IDE / Editor ──────────────────────────────────────────────────────────────
 .vscode/
