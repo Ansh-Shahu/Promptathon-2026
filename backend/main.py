@@ -59,7 +59,6 @@ from __future__ import annotations
 
 import logging
 import os
-import random
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Sequence
@@ -74,9 +73,11 @@ except ImportError:
 import uvicorn
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import crud
+import physics_engine
 from database import Base, SessionLocal, engine, get_db
 from schemas import DashboardStatsResponse, PredictionResponse, SensorPayload
 from config import settings
@@ -98,17 +99,8 @@ logger: logging.Logger = logging.getLogger("hvac_api")
 #  CONSTANTS
 # ══════════════════════════════════════════════════════════════════════════════
 
-# ISO 10816-3 velocity threshold for rotating machinery (mm/s RMS).
-# Readings above this classify the machine as operating in the
-# "Potentially Damaged" zone — our primary P-F curve trigger.
-ISO_10816_VIBRATION_THRESHOLD_MMS: float = 4.5
-
-# Mock risk score bands — widen or narrow these to tune alert sensitivity
-# until the real model is wired in.
-ANOMALOUS_RISK_SCORE_MIN: float = 0.75
-ANOMALOUS_RISK_SCORE_MAX: float = 0.99
-NOMINAL_RISK_SCORE_MIN: float = 0.01
-NOMINAL_RISK_SCORE_MAX: float = 0.15
+# (All physical constants and thresholds are now centralised in
+#  physics_engine.py to maintain a single source of truth.)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -194,16 +186,20 @@ app = FastAPI(
         "AI-driven anomaly detection for Commercial HVAC Chillers based on "
         "the **P-F (Potential-to-Failure) curve**, where vibration RMS is the "
         "primary leading indicator of impending mechanical failure.\n\n"
-        "## Current Mode\n"
-        "> ⚠️ **Mock Mode Active.** The Random Forest model is not yet trained. "
-        "Predictions are generated using an ISO 10816 vibration threshold "
-        "heuristic (`vibration_rms > 4.5 mm/s`) to unblock frontend development.\n\n"
+        "## Prediction Engine\n"
+        "The active inference engine is reported dynamically at runtime. "
+        "Check **`GET /api/v1/health`** → `prediction_mode` field for the current status:\n"
+        "- `ML Inference (Random Forest)` — trained `model.pkl` is loaded and running.\n"
+        "- `Mock Mode (ISO 10816 Heuristic)` — model artifact not found; "
+        "predictions use the ISO 10816 vibration threshold (4.5 mm/s) as a fallback.\n\n"
         "## Endpoints\n"
         "- **`POST /api/v1/predict`** — Submit a real-time sensor reading and "
         "receive a failure risk score, anomaly flag, and actionable maintenance alert.\n"
-        "- **`GET /api/v1/history`** — Retrieve the 100 most recent sensor "
-        "readings and their associated ML prediction results.\n"
-        "- **`GET /api/v1/health`** — Liveness and readiness probe.\n\n"
+        "- **`GET /api/v1/history`** — Retrieve paginated sensor readings and "
+        "their associated ML prediction results.\n"
+        "- **`GET /api/v1/stats`** — Aggregate KPI snapshot (total readings, "
+        "anomaly rate, peak and average risk score).\n"
+        "- **`GET /api/v1/health`** — Liveness/readiness probe with live model status.\n\n"
         "## Sensor Schema\n"
         "All 10 sensor parameters are validated against physical bounds wide "
         "enough to admit P-F curve degradation states. See `SensorPayload` for "
@@ -282,13 +278,15 @@ def _build_feature_vector(payload: SensorPayload) -> list[list[float]]:
 
 def _predict(payload: SensorPayload) -> PredictionResponse:
     """
-    Generate a failure risk prediction using the trained Random Forest model.
+    Generate a failure risk prediction for an incoming sensor payload.
 
     When `app.state.model` is loaded (model.pkl exists), this function builds
     a feature vector from the sensor payload and calls `predict_proba()` to
     obtain a calibrated probability of imminent failure. When the model is not
-    available (mock mode), it falls back to the ISO 10816 vibration threshold
-    heuristic to keep the API functional for frontend development.
+    available, it falls back to the **deterministic thermodynamic physics
+    engine** (`physics_engine.compute_risk_from_payload()`) which computes
+    risk from first-principles R-134a vapour-compression cycle calculations,
+    bearing degradation modelling, and ambient thermal penalties.
 
     Parameters
     ----------
@@ -352,33 +350,17 @@ def _predict(payload: SensorPayload) -> PredictionResponse:
                 "normal range. No action required."
             )
     else:
-        # ── FALLBACK: ISO 10816 MOCK MODE ─────────────────────────────────────
-        logger.warning("Model not loaded — using mock heuristic for prediction.")
+        # ── FALLBACK: DETERMINISTIC PHYSICS ENGINE ────────────────────────────
+        logger.info("Model not loaded — using physics engine for prediction.")
 
-        if vibration > ISO_10816_VIBRATION_THRESHOLD_MMS:
-            risk_score = random.uniform(
-                ANOMALOUS_RISK_SCORE_MIN,
-                ANOMALOUS_RISK_SCORE_MAX,
-            )
-            is_anomalous = True
-            urgency = "CRITICAL RISK" if risk_score >= 0.90 else "HIGH RISK"
-            actionable_alert = (
-                f"⚠️ {urgency} ({risk_score:.0%}): Vibration RMS of {vibration:.2f} mm/s "
-                f"exceeds threshold. Immediate bearing inspection recommended. "
-                "Schedule maintenance within 72 hours."
-            )
-        else:
-            risk_score = random.uniform(
-                NOMINAL_RISK_SCORE_MIN,
-                NOMINAL_RISK_SCORE_MAX,
-            )
-            is_anomalous = False
-            actionable_alert = (
-                f"✅ NOMINAL ({risk_score:.0%}): Vibration RMS of {vibration:.2f} mm/s "
-                f"is within the ISO 10816 healthy range "
-                f"(< {ISO_10816_VIBRATION_THRESHOLD_MMS} mm/s). "
-                "No maintenance action required. Continue scheduled monitoring."
-            )
+        risk_score, is_anomalous, actionable_alert = (
+            physics_engine.compute_risk_from_payload(payload.model_dump())
+        )
+
+        logger.info(
+            "Physics engine complete | risk_score=%.6f | is_anomalous=%s",
+            risk_score, is_anomalous,
+        )
 
     return PredictionResponse(
         timestamp=payload.timestamp,
@@ -439,23 +421,29 @@ async def health_check(request: Request) -> dict[str, Any]:
     - **status** — Always `"online"` when this endpoint is reachable.
     - **engine** — Framework identifier for infrastructure routing rules.
     - **version** — API semver; mirrors the value declared in the app factory.
-    - **timestamp** — Current server UTC time in ISO 8601 format. Clients can
-      diff this against their local clock to estimate one-way network latency.
-    - **uptime_seconds** — Fractional seconds since the lifespan startup hook
-      ran. Resets on every uvicorn hot-reload.
-    - **ml_model_loaded** — Reflects whether `app.state.model` has been
-      populated by the lifespan startup block. Currently `False` (mock mode).
+    - **timestamp** — Current server UTC time in ISO 8601 format.
+    - **uptime_seconds** — Fractional seconds since the lifespan startup hook ran.
+    - **ml_model_loaded** — `true` if `model.pkl` loaded successfully at startup.
+    - **prediction_mode** — Human-readable string describing the active inference
+      engine: `"ML Inference (Random Forest)"` when the model is loaded, or
+      `"Mock Mode (ISO 10816 Heuristic)"` when it is not.
     """
     now: datetime = datetime.now(timezone.utc)
     uptime: float = (now - request.app.state.start_time).total_seconds()
+    model_loaded: bool = getattr(request.app.state, "model", None) is not None
 
     return {
-        "status":          "online",
-        "engine":          "FastAPI",
-        "version":         "0.1.0",
-        "timestamp":       now.isoformat(),
-        "uptime_seconds":  round(uptime, 3),
-        "ml_model_loaded": getattr(request.app.state, "model", None) is not None,
+        "status":           "online",
+        "engine":           "FastAPI",
+        "version":          "0.1.0",
+        "timestamp":        now.isoformat(),
+        "uptime_seconds":   round(uptime, 3),
+        "ml_model_loaded":  model_loaded,
+        "prediction_mode":  (
+            "ML Inference (Random Forest)"
+            if model_loaded
+            else "Physics Engine (Thermodynamic Digital Twin)"
+        ),
     }
 
 
@@ -507,15 +495,17 @@ async def predict_failure_risk(
     response delivered to the SCADA client — persistence errors are logged
     server-side without impacting the real-time safety alert pipeline.
 
-    ### Current Behaviour (Mock Mode)
-    Applies an **ISO 10816 vibration threshold heuristic**:
-    - `vibration_rms > 4.5 mm/s` → High risk score (0.75–0.99), anomaly flagged.
-    - `vibration_rms ≤ 4.5 mm/s` → Low risk score (0.01–0.15), nominal.
+    ### Current Behaviour (Physics Engine Fallback)
+    When the ML model is not loaded, the endpoint delegates to the
+    **thermodynamic digital twin physics engine** which computes failure
+    risk from first-principles R-134a vapour-compression cycle calculations,
+    including ambient thermal penalties, bearing degradation modelling,
+    and multi-parameter weighted risk scoring.
 
-    ### Future Behaviour (Model Mode)
-    Replace mock logic in `_mock_predict()` with:
-        `model.predict_proba(feature_vector)[0][1]`
-    once the Scikit-Learn Random Forest artifact is available.
+    ### Model Mode (ML Inference)
+    When `model.pkl` is loaded at startup, the endpoint uses the trained
+    Random Forest model via `model.predict_proba(feature_vector)[0][1]`
+    for calibrated failure probability estimation.
 
     ### Validation
     Pydantic validates the request body automatically before this function
@@ -717,8 +707,6 @@ async def get_stats(
 
     Returns sentinel zeros and `"N/A"` timestamp when the database is empty.
     """
-    from sqlalchemy.exc import SQLAlchemyError
-
     try:
         stats: dict = crud.get_dashboard_stats(db)
         return DashboardStatsResponse(**stats)
